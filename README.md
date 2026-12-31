@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./readme_asset/banner.png" alt="Project banner" width="100%" />
+  <img src="./assets/netgoat-banner.png" alt="NetGoat" width="100%" />
 </p>
 
 <p align="center">
@@ -10,6 +10,7 @@
   <a href="#features">Features</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#getting-started">Getting Started</a> ·
+  <a href="#docker">Docker</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="#contributing">Contributing</a>
@@ -24,10 +25,15 @@
   </a>
 </p>
 
+# NetGoat telemetry server
+
 The NetGoat Telemetry Server receives runtime and application snapshots from
 NetGoat agents and serves an authenticated browser dashboard. It keeps a
 bounded, in-memory view of agents and recent events, so it runs without a
 database and restarts with a clean state.
+
+The repository also contains an independent software-error monitor in
+[`software-errors/`](software-errors/).
 
 ## Features
 
@@ -53,6 +59,26 @@ database and restarts with a clean state.
 - **Bundled error monitor.** An independent software-error monitor lives in
   [`software-errors/`](software-errors/).
 
+## Stack
+
+| Layer | Choice |
+| --- | --- |
+| Language | Go 1.27 (stdlib only for the server) |
+| Dashboard | Embedded HTML/CSS/JS served from `static/` |
+| Sessions | HMAC-signed JWT, 24 hours |
+| Error monitor | Node.js 26, no dependencies |
+| Container | distroless static Debian 13 (Go) and distroless Node 26, both non-root |
+
+Both processes are single-binary, dependency-free, and keep all state in
+memory. Nothing is persisted, so a restart clears history by design.
+
+## Prerequisites
+
+- Go 1.27 or newer
+- Node.js 26 or newer (only for the software-error monitor and the simulator
+  tests)
+- No database required
+
 ## Architecture
 
 ### Data flow
@@ -63,6 +89,8 @@ NetGoat agents ──POST /api/telemetry (X-Telemetry-Key)──▶ telemetry-se
                                               in-memory agent map + event ring
                                                               │
 Operators ──POST /api/login → bearer JWT → GET /api/*─────────┘
+
+apps ──POST /api/errors──▶ software-errors (separate process, port 9092)
 ```
 
 The service is a single-package Go binary (`main.go`) with an embedded static
@@ -154,6 +182,11 @@ credentials. If no credentials are configured, the local-development fallback
 is `admin` / `admin`; the server logs a warning, and that fallback is tolerated
 only on a loopback listen address.
 
+CAS is optional here too. Leave `CAS_ENABLED` (or `TELEMETRY_CAS_ENABLED`)
+unset to run the dashboard as a standalone telemetry viewer; set it to `true`
+when the dashboard should advertise a central administrative service
+integration.
+
 A positional port argument stays loopback-only:
 
 ```bash
@@ -215,6 +248,10 @@ Leaving `TELEMETRY_INGEST_KEY` unset fails closed with
 `503 {"error":"telemetry ingestion is not configured"}` and logs a warning.
 A wrong key returns `401`.
 
+NetGoat currently posts telemetry to the legacy-compatible `POST /api`
+endpoint. `POST /api/telemetry` is the canonical endpoint; `POST /` remains
+available for older clients. All three accept the same JSON payload.
+
 NetGoat agents only send telemetry when both `telemetry.enabled` and
 `cas.enabled` are true. Agents post to `${TELEMETRY_ENDPOINT}/api` every
 `telemetry.interval_seconds` (default 300 seconds), and `cas-bootstrap` posts a
@@ -222,7 +259,7 @@ startup event for each bundled service after enrollment. Each agent persists a
 random `instance_id` in `.telemetry-id` unless `NETGOAT_INSTANCE_ID` is set;
 duplicate IDs overwrite one another in the dashboard.
 
-### Docker and Compose
+## Docker
 
 The image is a static Go binary on distroless static Debian 13 running as
 `nonroot` on port `9091`, with a `/health` healthcheck. In Compose the service
@@ -230,19 +267,63 @@ runs read-only with a 16 MiB `/tmp` tmpfs, a 128 MiB memory limit, and
 `GOMEMLIMIT=128MiB`, and is bound to `127.0.0.1` by default via `${BIND_ADDR}`.
 
 ```bash
-docker build -t netgoat-telemetry ./services/telemetry-server
+# telemetry server
+docker build -t netgoat-telemetry .
+docker run --rm -p 9091:9091 \
+  -e TELEMETRY_ADMIN_PASSWORD="$(openssl rand -hex 16)" \
+  -e TELEMETRY_JWT_SECRET="$(openssl rand -hex 32)" \
+  -e TELEMETRY_INGEST_KEY="$(openssl rand -hex 32)" \
+  netgoat-telemetry
+
+# software error monitor
+docker build -t netgoat-software-errors ./software-errors
+docker run --rm -p 9092:9092 \
+  -e ERROR_MONITOR_INGEST_KEY="$(openssl rand -hex 32)" \
+  -e ERROR_MONITOR_ADMIN_KEY="$(openssl rand -hex 32)" \
+  netgoat-software-errors
 ```
 
-### Verification
+Published images: `ghcr.io/netgoat-xyz/telemetry`. The Go server runs on
+distroless static as `nonroot` with a bundled busybox for the `/health`
+healthcheck. The error monitor has its own Dockerfile under `software-errors/`
+and is documented in [its README](software-errors/README.md).
+
+The error monitor fails closed when its ingest or administrator keys are unset,
+but it still has no username/password login flow. Keep it on loopback or behind
+an authenticated TLS reverse proxy before exposing port `9092`.
+
+## Deployment
+
+Both services are stateless and safe to restart. Terminate TLS at a reverse
+proxy, keep the listeners on the agent network, and set every secret from the
+environment. Because the event ring and agent map are in memory, horizontal
+scaling gives each replica a partial view — run one replica unless agents are
+pinned to a replica.
+
+## Security
+
+- Admin sign-in is rate limited per source address: 5 failures trigger a
+  15-minute lockout, with a bounded tracking map.
+- Dashboard sessions are HMAC-signed and expire after 24 hours.
+- Ingestion payloads are size-limited and validated before touching state, and
+  ingestion fails closed when no key is configured.
+- The dashboard escapes stored telemetry so agent-supplied strings cannot
+  inject script.
+- Report vulnerabilities per [SECURITY.md](SECURITY.md); do not open a public issue.
+
+## Verification
 
 ```bash
+go vet ./...
 go test ./...
 go test -race ./...
-go vet ./...
 node --test scripts/dashboard.test.mjs
 node --test software-errors/server.test.mjs
-node scripts/fake-clients.mjs --clients 20 --rounds 3
 ```
+
+`go test` covers the ingestion contract, auth, retention bounds and the
+dashboard embedding. The Node suites cover the dashboard rendering and the
+software-error monitor.
 
 ## Documentation
 
@@ -266,3 +347,9 @@ Work on a branch, keep pull requests focused, and make sure `go vet`,
 `go test ./...`, and the dashboard and software-error checks pass before
 requesting review. Never commit `.env` files, real ingest keys, or production
 telemetry captures.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for repository conventions.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE).

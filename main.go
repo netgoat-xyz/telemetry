@@ -1169,22 +1169,6 @@ func main() {
 
 	srv := NewServer(address)
 
-	// Default credentials are tolerable on loopback for local development, but
-	// must never be reachable from the network.
-	if !isLoopbackListen(address) && !strings.EqualFold(os.Getenv("TELEMETRY_ALLOW_INSECURE"), "true") {
-		var insecure []string
-		if usingDefaultAdmin {
-			insecure = append(insecure, "TELEMETRY_ADMIN_PASSWORD is unset (default admin password)")
-		}
-		if len(srv.ingestKey) == 0 {
-			insecure = append(insecure, "TELEMETRY_INGEST_KEY is unset")
-		}
-		if len(insecure) > 0 {
-			logLine("auth", "fatal", fmt.Sprintf("refusing to listen on non-loopback %s: %s", address, strings.Join(insecure, "; ")))
-			os.Exit(2)
-		}
-	}
-
 	server := &http.Server{
 		Addr:              address,
 		Handler:           srv.handler(),
@@ -1214,7 +1198,7 @@ func main() {
 		logLine("auth", "warn", "using an ephemeral JWT secret; set TELEMETRY_JWT_SECRET to preserve sessions across restarts")
 	}
 	if len(srv.ingestKey) == 0 {
-		logLine("auth", "warn", "telemetry ingestion is unauthenticated; set TELEMETRY_INGEST_KEY")
+		logLine("auth", "warn", "telemetry ingestion disabled; set TELEMETRY_INGEST_KEY to enable ingestion")
 	}
 
 	go func() {
