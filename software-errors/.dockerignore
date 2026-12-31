@@ -1,5 +1,8 @@
 .git
 **/.git
 *.md
+**/*.test.mjs
 .env
 .env.*
+Dockerfile
+scripts/

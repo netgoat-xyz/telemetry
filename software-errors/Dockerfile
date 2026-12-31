@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 
-FROM gcr.io/distroless/nodejs22-debian13:nonroot
+FROM gcr.io/distroless/nodejs26-debian13:nonroot
 LABEL org.opencontainers.image.description="Minimal hardened NetGoat software error monitor runtime" \
-      org.opencontainers.image.base.name="gcr.io/distroless/nodejs22-debian13:nonroot"
+      org.opencontainers.image.base.name="gcr.io/distroless/nodejs26-debian13:nonroot"
 WORKDIR /app
 COPY --chown=nonroot:nonroot server.mjs ./
 COPY --chown=nonroot:nonroot static ./static

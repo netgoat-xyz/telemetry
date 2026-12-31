@@ -114,7 +114,12 @@ function secureEqual(left, right) {
 }
 
 function requireKey(req, expected, label) {
-  if (!expected) return;
+  // Fail closed. An unset key previously meant "auth disabled", so a deployment
+  // that forgot the variable silently accepted anonymous ingestion and reads.
+  // Refusing the request makes the misconfiguration obvious instead.
+  if (!expected) {
+    throw new HttpError(503, `${label} access is not configured`);
+  }
   if (!secureEqual(req.headers["x-error-monitor-key"] || "", expected)) {
     throw new HttpError(401, `invalid ${label} key`);
   }
@@ -483,15 +488,18 @@ async function handleApi(req, res, options) {
     }
 
     if (req.method === "GET" && url.pathname === "/api/stats") {
+      requireKey(req, options.adminKey, "administrator");
       return json(res, 200, stats(), corsOrigin);
     }
 
     if (req.method === "GET" && url.pathname === "/api/issues") {
+      requireKey(req, options.adminKey, "administrator");
       return json(res, 200, allIssueSummaries(Object.fromEntries(url.searchParams.entries())), corsOrigin);
     }
 
     const issueMatch = url.pathname.match(/^\/api\/issues\/([^/]+)$/);
     if (issueMatch) {
+      requireKey(req, options.adminKey, "administrator");
       const identifier = decodeURIComponent(issueMatch[1]);
       const issue = issuesById.get(identifier) || issues.get(identifier);
       if (!issue) return json(res, 404, { error: "issue not found" }, corsOrigin);
@@ -576,8 +584,8 @@ async function startServer() {
   server.listen(port, host, () => {
     log("info", `software error monitor listening on http://${host}:${port}`);
     log("info", `ingest endpoint http://${host}:${port}/api/errors`);
-    if (!configuredIngestKey) log("warn", "ingestion is unauthenticated; set ERROR_MONITOR_INGEST_KEY");
-    if (!configuredAdminKey) log("warn", "clear endpoint is disabled; set ERROR_MONITOR_ADMIN_KEY to enable it");
+    if (!configuredIngestKey) log("warn", "ERROR_MONITOR_INGEST_KEY is unset; ingestion will be refused (503)");
+    if (!configuredAdminKey) log("warn", "ERROR_MONITOR_ADMIN_KEY is unset; the dashboard and clear endpoint will be refused (503)");
   });
 
   let stopping = false;

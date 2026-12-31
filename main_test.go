@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -289,5 +290,45 @@ func TestListenAddressDefaultsToLoopbackAndValidatesPorts(t *testing.T) {
 	}
 	if _, err := listenAddress([]string{"70000"}); err == nil {
 		t.Fatal("expected invalid port error")
+	}
+}
+
+// TestStartupConfigRejectsUnusableSecrets pins the secret-quality validation
+// that `main` applies before binding. Without it a short or placeholder
+// TELEMETRY_JWT_SECRET is silently accepted and every admin JWT is forgeable.
+func TestStartupConfigRejectsUnusableSecrets(t *testing.T) {
+	previousJWTErr := jwtSecretConfigErr
+	previousAdminErr := adminConfigErr
+	previousIngestErr := ingestKeyConfigErr
+	t.Cleanup(func() {
+		jwtSecretConfigErr = previousJWTErr
+		adminConfigErr = previousAdminErr
+		ingestKeyConfigErr = previousIngestErr
+	})
+
+	// Baseline: a healthy configuration on loopback passes.
+	jwtSecretConfigErr = nil
+	adminConfigErr = nil
+	ingestKeyConfigErr = nil
+	if err := validateStartupConfig("127.0.0.1:9091"); err != nil {
+		t.Fatalf("valid configuration rejected: %v", err)
+	}
+
+	shortSecret := errors.New("TELEMETRY_JWT_SECRET must be at least 32 bytes")
+	jwtSecretConfigErr = shortSecret
+	if err := validateStartupConfig("127.0.0.1:9091"); err == nil {
+		t.Fatal("expected a short JWT secret to be rejected on loopback")
+	}
+	jwtSecretConfigErr = nil
+
+	adminConfigErr = errors.New("TELEMETRY_ADMIN_PASSWORD contains invalid characters")
+	if err := validateStartupConfig("127.0.0.1:9091"); err == nil {
+		t.Fatal("expected a malformed admin password to be rejected")
+	}
+	adminConfigErr = nil
+
+	ingestKeyConfigErr = errors.New("TELEMETRY_INGEST_KEY contains invalid characters")
+	if err := validateStartupConfig("127.0.0.1:9091"); err == nil {
+		t.Fatal("expected a malformed ingest key to be rejected")
 	}
 }

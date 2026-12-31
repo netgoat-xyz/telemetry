@@ -1,5 +1,6 @@
 # Go build and test artifacts
 /telemetry-server
+*.exe
 *.test
 *.out
 coverage.*
