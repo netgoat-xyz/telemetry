@@ -26,18 +26,33 @@ import (
 	"time"
 )
 
-var jwtSecret []byte
-var adminUsers = map[string]string{}
-var configuredIngestKey []byte
-var usingDefaultAdmin bool
-var usingEphemeralJWT bool
+var (
+	jwtSecret              []byte
+	adminUsers             = map[string]string{}
+	configuredIngestKey    []byte
+	usingDefaultAdmin      bool
+	usingWeakAdminPassword bool
+	usingWeakIngestKey     bool
+	usingEphemeralJWT      bool
+	casEnabled             bool
+	jwtSecretConfigErr     error
+	adminConfigErr         error
+	ingestKeyConfigErr     error
+)
 
-const jwtHeader = `{"alg":"HS256","typ":"JWT"}`
+const (
+	jwtHeader    = `{"alg":"HS256","typ":"JWT"}`
+	jwtIssuer    = "netgoat-telemetry"
+	maxJWTBytes  = 4096
+	minJWTSecret = 32
+)
 
 //go:embed static/index.html
 var dashboardHTML []byte
 
 func init() {
+	casEnabled = strings.EqualFold(os.Getenv("CAS_ENABLED"), "true") || strings.EqualFold(os.Getenv("TELEMETRY_CAS_ENABLED"), "true")
+
 	secret := os.Getenv("TELEMETRY_JWT_SECRET")
 	if secret == "" {
 		generated := make([]byte, 32)
@@ -48,32 +63,209 @@ func init() {
 		usingEphemeralJWT = true
 	} else {
 		jwtSecret = []byte(secret)
+		if err := validateJWTSecret(jwtSecret); err != nil {
+			jwtSecretConfigErr = err
+		}
 	}
 
 	username := os.Getenv("TELEMETRY_ADMIN_USERNAME")
 	if username == "" {
 		username = "admin"
 	}
+	if err := validateAdminUsername(username); err != nil {
+		adminConfigErr = err
+	}
 	pass := os.Getenv("TELEMETRY_ADMIN_PASSWORD")
-	if pass == "" {
+	if pass == "" || pass == "admin" {
 		pass = "admin"
 		usingDefaultAdmin = true
+	} else {
+		if err := validateAdminPassword(pass); err != nil {
+			adminConfigErr = err
+		}
+		if looksLikePlaceholder(pass) {
+			usingWeakAdminPassword = true
+		}
 	}
 	adminUsers[username] = pass
-	configuredIngestKey = []byte(os.Getenv("TELEMETRY_INGEST_KEY"))
+
+	ingestKey := os.Getenv("TELEMETRY_INGEST_KEY")
+	if ingestKey != "" {
+		if err := validateIngestKey(ingestKey); err != nil {
+			ingestKeyConfigErr = err
+		}
+		if looksLikePlaceholder(ingestKey) {
+			usingWeakIngestKey = true
+		}
+		configuredIngestKey = []byte(ingestKey)
+	} else {
+		configuredIngestKey = nil
+	}
+}
+
+func hasControlChars(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikePlaceholder(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if lower == "" {
+		return true
+	}
+	for _, marker := range []string{
+		"replace-with", "replace_with", "change-me", "change_me", "changeme",
+		"placeholder", "example", "your-secret", "your_secret", "your-key",
+		"your_key", "dev-secret", "test-secret", "insecure", "default-password",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateJWTSecret(secret []byte) error {
+	if len(secret) < minJWTSecret {
+		return fmt.Errorf("must be at least %d bytes", minJWTSecret)
+	}
+	if len(secret) > maxJWTBytes {
+		return fmt.Errorf("must not exceed %d bytes", maxJWTBytes)
+	}
+	if hasControlChars(string(secret)) {
+		return errors.New("must not contain control characters")
+	}
+	if looksLikePlaceholder(string(secret)) {
+		return errors.New("must not be a placeholder value")
+	}
+	distinct := make(map[byte]struct{}, 16)
+	for _, b := range secret {
+		distinct[b] = struct{}{}
+	}
+	if len(distinct) < 4 {
+		return errors.New("is too weak; use a random secret")
+	}
+	return nil
+}
+
+func validateAdminUsername(username string) error {
+	if username == "" {
+		return errors.New("TELEMETRY_ADMIN_USERNAME must not be empty")
+	}
+	if len(username) > 256 || hasControlChars(username) || strings.ContainsAny(username, " \t\r\n") {
+		return errors.New("TELEMETRY_ADMIN_USERNAME contains invalid characters")
+	}
+	return nil
+}
+
+func validateAdminPassword(password string) error {
+	if password == "" {
+		return errors.New("TELEMETRY_ADMIN_PASSWORD must not be empty")
+	}
+	if len(password) > 4096 || hasControlChars(password) {
+		return errors.New("TELEMETRY_ADMIN_PASSWORD contains invalid characters")
+	}
+	return nil
+}
+
+func validateIngestKey(key string) error {
+	if key == "" {
+		return nil
+	}
+	if len(key) > maxJWTBytes {
+		return fmt.Errorf("must not exceed %d bytes", maxJWTBytes)
+	}
+	if hasControlChars(key) || strings.ContainsAny(key, " \t\r\n") {
+		return errors.New("contains invalid characters")
+	}
+	return nil
+}
+
+func exposureIssues() []string {
+	var issues []string
+	if usingDefaultAdmin {
+		issues = append(issues, "TELEMETRY_ADMIN_PASSWORD is unset or set to the default admin password")
+	} else if usingWeakAdminPassword {
+		issues = append(issues, "TELEMETRY_ADMIN_PASSWORD is a placeholder value")
+	}
+	if len(configuredIngestKey) == 0 {
+		issues = append(issues, "TELEMETRY_INGEST_KEY is unset (ingestion is disabled)")
+	} else if usingWeakIngestKey {
+		issues = append(issues, "TELEMETRY_INGEST_KEY is a placeholder value")
+	}
+	if usingEphemeralJWT {
+		issues = append(issues, "TELEMETRY_JWT_SECRET is unset (ephemeral session secret)")
+	}
+	return issues
+}
+
+func validateStartupConfig(address string) error {
+	if jwtSecretConfigErr != nil {
+		return fmt.Errorf("TELEMETRY_JWT_SECRET: %w", jwtSecretConfigErr)
+	}
+	if adminConfigErr != nil {
+		return adminConfigErr
+	}
+	if ingestKeyConfigErr != nil {
+		return fmt.Errorf("TELEMETRY_INGEST_KEY: %w", ingestKeyConfigErr)
+	}
+	if !isLoopbackListen(address) && !strings.EqualFold(os.Getenv("TELEMETRY_ALLOW_INSECURE"), "true") {
+		if issues := exposureIssues(); len(issues) > 0 {
+			return fmt.Errorf("refusing to listen on non-loopback %s: %s", address, strings.Join(issues, "; "))
+		}
+	}
+	return nil
 }
 
 type JWTClaims struct {
 	Sub string `json:"sub"`
+	Iss string `json:"iss"`
 	Exp int64  `json:"exp"`
 	Iat int64  `json:"iat"`
+	Nbf int64  `json:"nbf,omitempty"`
+}
+
+type jwtHeaderClaims struct {
+	Alg string `json:"alg"`
+	Typ string `json:"typ"`
+}
+
+func parseJWTHeader(encoded string) error {
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(raw) == 0 || len(raw) > 512 {
+		return errors.New("invalid JWT header")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var header jwtHeaderClaims
+	if err := decoder.Decode(&header); err != nil {
+		return errors.New("invalid JWT header")
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return errors.New("invalid JWT header")
+	}
+	if header.Alg != "HS256" {
+		return errors.New("unsupported JWT algorithm")
+	}
+	if header.Typ != "" && header.Typ != "JWT" {
+		return errors.New("unsupported JWT type")
+	}
+	return nil
 }
 
 func createToken(username string) (string, error) {
+	now := time.Now()
 	claims := JWTClaims{
 		Sub: username,
-		Exp: time.Now().Add(24 * time.Hour).Unix(),
-		Iat: time.Now().Unix(),
+		Iss: jwtIssuer,
+		Exp: now.Add(24 * time.Hour).Unix(),
+		Iat: now.Unix(),
+		Nbf: now.Unix(),
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
@@ -92,17 +284,20 @@ func createToken(username string) (string, error) {
 }
 
 func validateToken(token string) (string, bool) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
+	if len(jwtSecret) == 0 || token == "" || len(token) > maxJWTBytes || strings.ContainsAny(token, " \t\r\n") {
 		return "", false
 	}
-	if parts[0] != base64.RawURLEncoding.EncodeToString([]byte(jwtHeader)) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", false
+	}
+	if err := parseJWTHeader(parts[0]); err != nil {
 		return "", false
 	}
 
 	message := parts[0] + "." + parts[1]
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
+	if err != nil || len(sig) != sha256.Size {
 		return "", false
 	}
 
@@ -115,7 +310,7 @@ func validateToken(token string) (string, bool) {
 	}
 
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
+	if err != nil || len(payload) == 0 || len(payload) > maxJWTBytes {
 		return "", false
 	}
 
@@ -125,7 +320,13 @@ func validateToken(token string) (string, bool) {
 	}
 
 	now := time.Now().Unix()
-	if claims.Sub == "" || claims.Exp <= now || claims.Iat <= 0 || claims.Iat > now+60 {
+	if claims.Sub == "" || claims.Iss != jwtIssuer || claims.Exp <= now {
+		return "", false
+	}
+	if claims.Iat <= 0 || claims.Iat > now+60 {
+		return "", false
+	}
+	if claims.Nbf != 0 && (claims.Nbf < 0 || claims.Nbf > now+60) {
 		return "", false
 	}
 	if _, ok := adminUsers[claims.Sub]; !ok {
@@ -232,6 +433,20 @@ type Server struct {
 	started    time.Time
 	address    string
 	ingestKey  []byte
+	logins     *loginThrottle
+}
+
+// loginThrottle rate-limits admin sign-in attempts per source address so the
+// password cannot be brute-forced over the network.
+type loginThrottle struct {
+	mu       sync.Mutex
+	attempts map[string]*loginAttempt
+}
+
+type loginAttempt struct {
+	failures    int
+	lockedUntil time.Time
+	lastSeen    time.Time
 }
 
 const (
@@ -267,7 +482,78 @@ func NewServer(address string) *Server {
 		started:   time.Now(),
 		address:   address,
 		ingestKey: append([]byte(nil), configuredIngestKey...),
+		logins:    &loginThrottle{attempts: make(map[string]*loginAttempt)},
 	}
+}
+
+const (
+	maxLoginFailures   = 5
+	loginLockoutWindow = 15 * time.Minute
+	loginAttemptTTL    = time.Hour
+	maxTrackedLoginIPs = 4096
+)
+
+// allow reports whether key may attempt a login now.
+func (t *loginThrottle) allow(key string) (bool, time.Duration) {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pruneLocked(now)
+
+	entry := t.attempts[key]
+	if entry == nil {
+		return true, 0
+	}
+	if now.Before(entry.lockedUntil) {
+		return false, time.Until(entry.lockedUntil)
+	}
+	return true, 0
+}
+
+func (t *loginThrottle) recordFailure(key string) {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pruneLocked(now)
+
+	entry := t.attempts[key]
+	if entry == nil {
+		if len(t.attempts) >= maxTrackedLoginIPs {
+			return
+		}
+		entry = &loginAttempt{}
+		t.attempts[key] = entry
+	}
+	entry.failures++
+	entry.lastSeen = now
+	if entry.failures >= maxLoginFailures {
+		entry.lockedUntil = now.Add(loginLockoutWindow)
+		entry.failures = 0
+	}
+}
+
+func (t *loginThrottle) recordSuccess(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.attempts, key)
+}
+
+func (t *loginThrottle) pruneLocked(now time.Time) {
+	for key, entry := range t.attempts {
+		if now.After(entry.lockedUntil) && now.Sub(entry.lastSeen) > loginAttemptTTL {
+			delete(t.attempts, key)
+		}
+	}
+}
+
+// loginKey identifies the peer for throttling. RemoteAddr is used rather than
+// any forwarded header because those are attacker-controlled.
+func loginKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
@@ -288,7 +574,13 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) ingestAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if len(s.ingestKey) > 0 && !constantTimeEqual(r.Header.Get("X-Telemetry-Key"), string(s.ingestKey)) {
+		// Fail closed: with no key configured, ingestion previously accepted
+		// spoofed telemetry from anyone who could reach the port.
+		if len(s.ingestKey) == 0 {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "telemetry ingestion is not configured"})
+			return
+		}
+		if !constantTimeEqual(r.Header.Get("X-Telemetry-Key"), string(s.ingestKey)) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid telemetry key"})
 			return
 		}
@@ -315,6 +607,13 @@ func constantTimeEqual(left, right string) bool {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	peer := loginKey(r)
+	if allowed, retryAfter := s.logins.allow(peer); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed sign-in attempts"})
+		return
+	}
+
 	var creds struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -330,9 +629,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	validPassword := constantTimeEqual(creds.Password, expectedPass)
 	if !ok || !validPassword {
+		s.logins.recordFailure(peer)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
 		return
 	}
+	s.logins.recordSuccess(peer)
 
 	token, err := createToken(creds.Username)
 	if err != nil {
@@ -791,12 +1092,27 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
 		"uptime_seconds": int64(time.Since(s.started).Seconds()),
+		"cas_enabled":    casEnabled,
 	})
 }
 
 func serveDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(dashboardHTML))
+	body := bytes.ReplaceAll(dashboardHTML, []byte("__NETGOAT_CAS_ENABLED__"), []byte(strconv.FormatBool(casEnabled)))
+	http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(body))
+}
+
+// isLoopbackListen reports whether the listen address only accepts local traffic.
+func isLoopbackListen(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func listenAddress(args []string) (string, error) {
@@ -842,7 +1158,32 @@ func main() {
 		os.Exit(2)
 	}
 
+	// Reject unusable configuration before binding. The secret-quality checks
+	// (short/placeholder JWT secret, control characters, malformed credentials)
+	// apply on loopback too: a 4-byte HMAC key is forgeable regardless of which
+	// interface the dashboard listens on.
+	if err := validateStartupConfig(address); err != nil {
+		logLine("server", "fatal", err.Error())
+		os.Exit(2)
+	}
+
 	srv := NewServer(address)
+
+	// Default credentials are tolerable on loopback for local development, but
+	// must never be reachable from the network.
+	if !isLoopbackListen(address) && !strings.EqualFold(os.Getenv("TELEMETRY_ALLOW_INSECURE"), "true") {
+		var insecure []string
+		if usingDefaultAdmin {
+			insecure = append(insecure, "TELEMETRY_ADMIN_PASSWORD is unset (default admin password)")
+		}
+		if len(srv.ingestKey) == 0 {
+			insecure = append(insecure, "TELEMETRY_INGEST_KEY is unset")
+		}
+		if len(insecure) > 0 {
+			logLine("auth", "fatal", fmt.Sprintf("refusing to listen on non-loopback %s: %s", address, strings.Join(insecure, "; ")))
+			os.Exit(2)
+		}
+	}
 
 	server := &http.Server{
 		Addr:              address,

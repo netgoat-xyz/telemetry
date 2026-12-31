@@ -100,14 +100,21 @@ test("HTTP API hardening", async (t) => {
 
       const invalidStatus = await fetch(`${baseURL}/api/issues/${issue.id}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Error-Monitor-Key": adminKey },
         body: JSON.stringify({ status: "deleted" }),
       });
       assert.equal(invalidStatus.status, 422);
 
-      const resolved = await fetch(`${baseURL}/api/issues/${issue.id}`, {
+      const anonymousResolve = await fetch(`${baseURL}/api/issues/${issue.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "resolved" }),
+      });
+      assert.equal(anonymousResolve.status, 401);
+
+      const resolved = await fetch(`${baseURL}/api/issues/${issue.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "X-Error-Monitor-Key": adminKey },
         body: JSON.stringify({ status: "resolved" }),
       });
       assert.equal(resolved.status, 200);
@@ -142,6 +149,40 @@ test("HTTP API hardening", async (t) => {
       });
       assert.equal(allowed.status, 204);
       assert.equal(allowed.headers.get("access-control-allow-origin"), "https://console.example.test");
+    });
+  });
+
+  await t.test("requires the administrator key for reads and fail-closes when unset", async () => {
+    clearState();
+    await withServer({ ingestKey, adminKey }, async (baseURL) => {
+      await postJSON(`${baseURL}/api/errors`, errorEvent(), { "X-Error-Monitor-Key": ingestKey });
+
+      for (const path of ["/api/stats", "/api/issues"]) {
+        const anonymous = await fetch(`${baseURL}${path}`);
+        assert.equal(anonymous.status, 401, `${path} must reject anonymous reads`);
+        assert.equal(anonymous.headers.get("access-control-allow-origin"), null);
+      }
+
+      const authed = await fetch(`${baseURL}/api/stats`, {
+        headers: { "X-Error-Monitor-Key": adminKey },
+      });
+      assert.equal(authed.status, 200);
+      assert.equal((await authed.json()).total_events, 1);
+    });
+
+    // No keys configured at all: every authenticated surface must refuse rather
+    // than silently allowing anonymous access.
+    clearState();
+    await withServer({ ingestKey: "", adminKey: "" }, async (baseURL) => {
+      const openIngest = await postJSON(`${baseURL}/api/errors`, errorEvent());
+      assert.equal(openIngest.status, 503);
+      assert.equal(stats().total_events, 0);
+
+      const openRead = await fetch(`${baseURL}/api/stats`);
+      assert.equal(openRead.status, 503);
+
+      const openClear = await fetch(`${baseURL}/api/clear`, { method: "POST" });
+      assert.equal(openClear.status, 403);
     });
   });
 

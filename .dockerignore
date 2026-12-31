@@ -1,0 +1,11 @@
+.git
+**/.git
+*.md
+*.exe
+telemetry-server
+.env
+.env.*
+Dockerfile
+**/*_test.go
+scripts/
+software-errors/
